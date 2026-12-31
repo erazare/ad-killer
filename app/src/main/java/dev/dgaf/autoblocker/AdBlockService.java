@@ -77,6 +77,27 @@ import java.util.Locale;
  * and it does not count as a failure: the ad ended, the machine
  * worked. Block stays the primary weapon wherever a door exists.
  *
+ * v1.5 fixes, from Keith's full-day burn test of v1.4 (2026-12-31:
+ * 38 confirmed blocks, 9 skip fallbacks, ZERO unconfirmed):
+ *  - The skip fallback fired 6–10 s after detection — long enough that
+ *    Keith caught himself tapping Skip by hand, forgetting the app
+ *    would do it. SKIP_FALLBACK_DELAY_MS is now 3 s.
+ *  - The panel-load race: the panel shell ("My Ad Center" title and
+ *    Close, nothing else) renders before its rows do, and a scan that
+ *    arrives during the shell counts a failure. At 11:29 three
+ *    straight shell-only scans burned all three tries on one ad and
+ *    forced the 60 s backoff. A shell-only panel now gets the long
+ *    SHELL_PANEL_TIMEOUT_MS wait with rescans, and the panel labels
+ *    kept for the log refresh every poll, so a failure report shows
+ *    the panel's final state rather than its first empty shell.
+ *  - The device-settings panel ("Google shows ads based on settings
+ *    for this device") has NO Block row by design — Report only. v1.4
+ *    retried it three times and backed off, treating a no-door ad as
+ *    a failure. It is now recognized on sight: the panel is closed,
+ *    the attempt ends as neither a block nor a failure, both entry
+ *    paths are suppressed for that ad, and the skip fallback — its
+ *    grace clock already served — owns the ad from there.
+ *
  * Safety rules baked in:
  *  - New attempts start ONLY inside com.google.android.youtube.
  *  - The three-dot "More options" tap happens ONLY while an ad is detected
@@ -110,7 +131,9 @@ public class AdBlockService extends AccessibilityService {
     private static final long CLOSE_TIMEOUT_MS = 3500;
     private static final long PANEL_GONE_GRACE_MS = 1500;
     private static final long SUCCESS_COOLDOWN_MS = 20_000;
-    private static final long SKIP_FALLBACK_DELAY_MS = 6_000;
+    private static final long SKIP_FALLBACK_DELAY_MS = 3_000;
+    private static final long SHELL_PANEL_TIMEOUT_MS = 12_000;
+    private static final long NO_BLOCK_PATH_SUPPRESS_MS = 20_000;
     private static final long SKIP_COOLDOWN_MS = 8_000;
     private static final long FAIL_COOLDOWN_MS = 10_000;
     private static final long BACKOFF_MS = 60_000;
@@ -128,6 +151,8 @@ public class AdBlockService extends AccessibilityService {
     private boolean menuSeen = false;
     private String lastMenuItems = "";
     private boolean panelLogged = false;
+    private boolean shellPanelSeen = false;
+    private long noBlockPathUntil = 0;
     private String lastPanelLabels = "";
     private String lastPanelWhere = "";
     private boolean blockTappedInPanel = false;
@@ -219,6 +244,7 @@ public class AdBlockService extends AccessibilityService {
         menuSeen = false;
         lastMenuItems = "";
         panelLogged = false;
+        shellPanelSeen = false;
         lastPanelLabels = "";
         lastPanelWhere = "";
         blockTappedInPanel = false;
@@ -292,7 +318,7 @@ public class AdBlockService extends AccessibilityService {
         // PRIMARY entry (v1.1): the ad's corner "More options" (three dots).
         // Only ever tapped while an ad is detected on screen.
         AccessibilityNodeInfo more = findMoreOptions(root);
-        if (more != null) {
+        if (more != null && now >= noBlockPathUntil) {
             Rect r = new Rect();
             more.getBoundsInScreen(r);
             LogStore.log(this, "Ad detected. Entry path: MENU — tapping 'More options' at "
@@ -308,7 +334,7 @@ public class AdBlockService extends AccessibilityService {
 
         // FALLBACK entry (v1.0): a direct "Why this ad?" / ad-info control.
         AccessibilityNodeInfo entry = findAdInfoEntry(root);
-        if (entry != null) {
+        if (entry != null && now >= noBlockPathUntil) {
             LogStore.log(this, "Ad detected. Entry path: DIRECT — opening My Ad Center via '"
                     + labelOf(entry) + "'.");
             noEntrySince = 0;
@@ -324,7 +350,7 @@ public class AdBlockService extends AccessibilityService {
         // No entry path on this ad. Run the v1.4 grace clock: the dots,
         // when an ad has them, show up early — give them time to appear
         // before settling for the consolation prize.
-        if (more == null) {
+        if (more == null || now < noBlockPathUntil) {
             if (noEntrySince == 0) noEntrySince = now;
             if (now - noEntrySince >= SKIP_FALLBACK_DELAY_MS) {
                 AccessibilityNodeInfo skip = findSkipButton(root);
@@ -446,14 +472,33 @@ public class AdBlockService extends AccessibilityService {
         }
 
         if (panel != null) {
+            String labels = labelsOf(panel.root);
             if (!panelLogged) {
                 panelLogged = true;
                 lastPanelWhere = panel.describe();
-                lastPanelLabels = labelsOf(panel.root);
+                lastPanelLabels = labels;
                 LogStore.log(this, "Panel found in " + lastPanelWhere
                         + ". Panel labels: " + lastPanelLabels);
+            } else {
+                // Refresh every poll: a failure report should show the
+                // panel's final state, not its first empty shell (v1.5).
+                lastPanelWhere = panel.describe();
+                lastPanelLabels = labels;
             }
             AccessibilityNodeInfo block = findBlockInRoot(panel.root);
+            if (block == null && isDeviceSettingsPanel(panel.root)) {
+                // v1.5: this panel has no Block row BY DESIGN (Report
+                // only). Recognize it on sight instead of retrying it
+                // into the backoff.
+                handleNoBlockPathPanel(panel, now);
+                return;
+            }
+            if (block == null && !shellPanelSeen && isShellOnlyPanel(panel.root)) {
+                shellPanelSeen = true;
+                LogStore.log(this, "Panel shell is up (title and Close only) "
+                        + "— rows still loading. Waiting for the rows "
+                        + "instead of failing the attempt.");
+            }
             if (block != null) {
                 // GESTURE-FIRST (v1.3): the panel is a web-style surface
                 // where ACTION_CLICK on the row is a silent no-op — v1.2's
@@ -476,6 +521,13 @@ public class AdBlockService extends AccessibilityService {
         }
 
         if (now > stateDeadline) {
+            // v1.5 shell race: a shell-only panel (title + Close, rows
+            // still rendering) gets the long wait, rescanning each poll,
+            // instead of counting a failure at the ordinary deadline.
+            if (panel != null && shellPanelSeen && isShellOnlyPanel(panel.root)
+                    && now < stateEnteredAt + SHELL_PANEL_TIMEOUT_MS) {
+                return;
+            }
             if (panelLogged) {
                 fail("panel opened but no Block row found. Panel (" + lastPanelWhere
                         + ") labels: " + lastPanelLabels);
@@ -483,6 +535,45 @@ public class AdBlockService extends AccessibilityService {
                 fail("panel never opened (no My Ad Center found in any window)");
             }
         }
+    }
+
+    /** The panel SHELL: the "My Ad Center" title and Close are up but
+     *  nothing else has rendered — no Block row, and none of the panel's
+     *  other furniture (Report, About this advertiser, Customize) either.
+     *  Rows that are merely slow land here; a panel that HAS rendered
+     *  without a Block row does not. */
+    private boolean isShellOnlyPanel(AccessibilityNodeInfo root) {
+        if (findTextOrDescContains(root, "My Ad Center") == null) return false;
+        if (findBlockInRoot(root) != null) return false;
+        if (findTextOrDescExact(root, "Report") != null) return false;
+        if (findTextOrDescContains(root, "About this advertiser") != null) return false;
+        if (findTextOrDescContains(root, "Customize") != null) return false;
+        return true;
+    }
+
+    /** The device-settings panel: "Google shows ads based on settings
+     *  for this device." Its panel carries Report and no Block row, by
+     *  design — there is no door to knock on. */
+    private boolean isDeviceSettingsPanel(AccessibilityNodeInfo root) {
+        return findTextOrDescContains(root, "based on settings for this device") != null;
+    }
+
+    /** A no-Block-path panel is neither a block nor a failure. Close it,
+     *  suppress both entry paths for this ad (so the same door is not
+     *  re-opened on the next poll), and hand the ad to the skip fallback
+     *  with its grace clock already served. The failure counter is left
+     *  exactly as it stood. */
+    private void handleNoBlockPathPanel(RootInfo panel, long now) {
+        LogStore.log(this, "No-Block-path panel: 'Google shows ads based on "
+                + "settings for this device' — this ad's panel has no Block "
+                + "row by design (Report only). Not a failure and not a "
+                + "block. Closing the panel; the skip fallback owns this ad.");
+        AccessibilityNodeInfo close = findCloseButton(panel.root);
+        if (close != null) tapNode(close, "Close");
+        noBlockPathUntil = now + NO_BLOCK_PATH_SUPPRESS_MS;
+        noEntrySince = now - SKIP_FALLBACK_DELAY_MS;
+        state = State.COOLDOWN;
+        cooldownUntil = now + 1500;
     }
 
     private void stepWaitConfirm(List<RootInfo> roots, RootInfo panel, long now) {

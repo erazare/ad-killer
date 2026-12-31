@@ -8,11 +8,12 @@ every ad.
 **Deliverable:** `ad-killer.apk` — a debug-signed, sideloadable APK, released
 through the **Releases section of this GitHub repository** (not on any website,
 not on the Play Store). Package `dev.dgaf.autoblocker`, min Android 8.0
-(API 26), target API 35. **Version 1.3** (v1.0's entry step never fired on
+(API 26), target API 35. **Version 1.5** (v1.0's entry step never fired on
 Keith's YouTube build; v1.1 found the three dots and opened the panel but
 never tapped Block; v1.2 tapped Block with a node click that the panel
-silently ignored, then claimed success on faith — see the flow below for
-what changed).
+silently ignored, then claimed success on faith; v1.4 added the Skip
+fallback for ads with no Block path at all; v1.5 is tuned on v1.4's
+full-day burn test — see the flow below for what changed).
 
 ## What it does
 
@@ -128,12 +129,28 @@ Safety rails:
 - **Skip fallback (v1.4, Keith's call):** some ad formats — the
   direct-response card species with a "Shop now" banner — never render
   the three dots or any ad-info entry, so no Block path exists. If an
-  ad has shown **no entry path for 6 seconds**, the app taps the Skip
-  control (exact labels "Skip" / "Skip ad" / "Skip ads" only, visible
-  and enabled, gesture-first). The log writes it as **SKIPPED
+  ad has shown **no entry path for 3 seconds** (6 in v1.4 — the
+  burn-test log showed the fallback landing 6–10 s after detection,
+  long enough for a finger to beat it to the button), the app taps the
+  Skip control (exact labels "Skip" / "Skip ad" / "Skip ads" only,
+  visible and enabled, gesture-first). The log writes it as **SKIPPED
   (fallback)** — never as a block, and not as a failure either: the ad
   ended, no block was filed. Block remains the primary weapon wherever
   a door exists.
+- **Panel shell wait (v1.5):** the My Ad Center panel renders its
+  shell — title and Close — before its rows. A scan that arrives
+  during the shell used to count a failure; at one point in the burn
+  test three straight shell-only scans burned all three tries on a
+  single ad and forced the 60 s backoff. A shell-only panel now gets
+  a longer wait with rescans until its rows land, and the panel labels
+  kept for the log refresh every poll, so a failure report shows the
+  panel's final state rather than its first empty shell.
+- **No-Block-path panels (v1.5):** one panel species — "Google shows
+  ads based on settings for this device" — carries **no Block row by
+  design** (Report only). It is recognized on sight: the panel is
+  closed, the attempt ends as neither a block nor a failure, the entry
+  paths stay suppressed for that ad, and the Skip fallback (its grace
+  clock already served) owns the ad from there.
 
 ## Install on the tablet
 
@@ -200,6 +217,13 @@ no more photographing the screen line by line. Especially useful lines:
 - `FAILED: panel opened but no Block row found. Panel (...) labels: ...` —
   the panel was found but holds no Block row; the label list shows what it
   *does* hold.
+- `Panel shell is up (title and Close only) — rows still loading. Waiting
+  for the rows instead of failing the attempt.` — the panel-load race,
+  caught and waited out (v1.5).
+- `No-Block-path panel: 'Google shows ads based on settings for this
+  device' — ...` — the device-settings panel, recognized on sight: no
+  Block row exists on it by design, so the panel is closed without a
+  failure and the Skip fallback takes the ad (v1.5).
 
 Report **which step failed plus the log lines around it**, and the next build
 can be aimed at the real screen instead of a guess.
