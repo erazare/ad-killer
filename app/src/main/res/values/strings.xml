@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Ad Killer</string>
+    <string name="service_description">Ad Killer watches for ads inside the YouTube app. When an ad starts, it opens the ad\'s three-dot menu (or its My Ad Center panel where one is offered directly), taps Block, confirms the ad was blocked, and closes the panel so your video resumes. It does nothing in any other app, and it never taps Install or purchase buttons.</string>
+</resources>
