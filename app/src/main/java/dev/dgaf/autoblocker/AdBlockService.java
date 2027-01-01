@@ -98,6 +98,25 @@ import java.util.Locale;
  *    paths are suppressed for that ad, and the skip fallback — its
  *    grace clock already served — owns the ad from there.
  *
+ * v1.6 fixes, from Keith's first v1.5 test (2026-12-31 evening: 4
+ * confirmed blocks, the shell fix landing twice — then the install-
+ * card species broke it a different way):
+ *  - The CinePush / CineShot card ads open My Ad Center as an overlay
+ *    INSIDE the page window. As the card expands, the window list
+ *    flickers, one poll sees neither a YouTube window nor the panel,
+ *    and the old code abandoned the attempt on the spot ("Reset to
+ *    idle: left YouTube") — leaving the card hanging open on Keith's
+ *    screen. The gone-condition must now persist for GONE_GRACE_MS of
+ *    polls before an attempt is abandoned.
+ *  - When the tracked panel IS the whole page window, the v1.5 shell
+ *    test (which reads the entire tree) is poisoned by furniture
+ *    elsewhere on the page, so the long wait never engaged and the
+ *    attempt failed at the ordinary deadline. The long row wait now
+ *    applies to ANY title-bearing panel window still missing its
+ *    Block row, shell or page.
+ *  - A panel wait that truly times out now taps Close on the way out.
+ *    A failed attempt no longer leaves a panel hanging open.
+ *
  * Safety rules baked in:
  *  - New attempts start ONLY inside com.google.android.youtube.
  *  - The three-dot "More options" tap happens ONLY while an ad is detected
@@ -133,6 +152,7 @@ public class AdBlockService extends AccessibilityService {
     private static final long SUCCESS_COOLDOWN_MS = 20_000;
     private static final long SKIP_FALLBACK_DELAY_MS = 3_000;
     private static final long SHELL_PANEL_TIMEOUT_MS = 12_000;
+    private static final long GONE_GRACE_MS = 3_000;
     private static final long NO_BLOCK_PATH_SUPPRESS_MS = 20_000;
     private static final long SKIP_COOLDOWN_MS = 8_000;
     private static final long FAIL_COOLDOWN_MS = 10_000;
@@ -152,7 +172,9 @@ public class AdBlockService extends AccessibilityService {
     private String lastMenuItems = "";
     private boolean panelLogged = false;
     private boolean shellPanelSeen = false;
+    private boolean rowWaitLogged = false;
     private long noBlockPathUntil = 0;
+    private long goneSince = 0;
     private String lastPanelLabels = "";
     private String lastPanelWhere = "";
     private boolean blockTappedInPanel = false;
@@ -245,6 +267,8 @@ public class AdBlockService extends AccessibilityService {
         lastMenuItems = "";
         panelLogged = false;
         shellPanelSeen = false;
+        rowWaitLogged = false;
+        goneSince = 0;
         lastPanelLabels = "";
         lastPanelWhere = "";
         blockTappedInPanel = false;
@@ -287,9 +311,19 @@ public class AdBlockService extends AccessibilityService {
             if (YOUTUBE_PKG.equals(ri.pkg)) { youtubePresent = true; break; }
         }
         if (!youtubePresent && panel == null) {
-            resetToIdle("left YouTube (no YouTube window and no panel in any window)");
+            // v1.6: the install-card overlays (CinePush, CineShot) make
+            // the window list flicker as they expand — one poll can see
+            // neither YouTube nor the panel while the attempt is very
+            // much alive. The gone-condition has to PERSIST for
+            // GONE_GRACE_MS before it may abandon an attempt.
+            if (goneSince == 0) goneSince = now;
+            if (now - goneSince >= GONE_GRACE_MS) {
+                resetToIdle("left YouTube (no YouTube window and no panel "
+                        + "in any window for 3s)");
+            }
             return;
         }
+        goneSince = 0;
 
         switch (state) {
             case WAIT_MENU:
@@ -521,14 +555,36 @@ public class AdBlockService extends AccessibilityService {
         }
 
         if (now > stateDeadline) {
-            // v1.5 shell race: a shell-only panel (title + Close, rows
-            // still rendering) gets the long wait, rescanning each poll,
-            // instead of counting a failure at the ordinary deadline.
-            if (panel != null && shellPanelSeen && isShellOnlyPanel(panel.root)
+            // The long row wait. v1.5 applied it only to a true shell
+            // (title + Close, nothing else in the tree) — but when the
+            // panel is an overlay inside the PAGE window, the page's own
+            // furniture poisons that test and the wait never engaged
+            // (v1.5 log, 20:35:12). v1.6: ANY panel window that is still
+            // up and still missing its Block row gets the long wait,
+            // rescanning each poll, shell or page.
+            boolean panelStillUp = panel != null
+                    && (findTextOrDescContains(panel.root, "My Ad Center") != null
+                        || findTextOrDescContains(panel.root,
+                                "Why you're seeing this ad") != null);
+            if (panelStillUp && findBlockInRoot(panel.root) == null
                     && now < stateEnteredAt + SHELL_PANEL_TIMEOUT_MS) {
+                if (!rowWaitLogged) {
+                    rowWaitLogged = true;
+                    LogStore.log(this, "No Block row yet at the ordinary "
+                            + "deadline — holding the long wait for the "
+                            + "rows to land.");
+                }
                 return;
             }
             if (panelLogged) {
+                // v1.6: never leave a panel hanging open on a failed
+                // attempt — close it on the way out.
+                if (panel != null) {
+                    AccessibilityNodeInfo close = findCloseButton(panel.root);
+                    if (close != null && tapNode(close, "Close")) {
+                        LogStore.log(this, "Closed the panel on the way out.");
+                    }
+                }
                 fail("panel opened but no Block row found. Panel (" + lastPanelWhere
                         + ") labels: " + lastPanelLabels);
             } else {
@@ -750,6 +806,7 @@ public class AdBlockService extends AccessibilityService {
 
     private void resetToIdle(String why) {
         LogStore.log(this, "Reset to idle: " + why);
+        goneSince = 0;
         state = State.IDLE;
     }
 

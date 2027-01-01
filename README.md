@@ -8,12 +8,13 @@ every ad.
 **Deliverable:** `ad-killer.apk` — a debug-signed, sideloadable APK, released
 through the **Releases section of this GitHub repository** (not on any website,
 not on the Play Store). Package `dev.dgaf.autoblocker`, min Android 8.0
-(API 26), target API 35. **Version 1.5** (v1.0's entry step never fired on
+(API 26), target API 35. **Version 1.6** (v1.0's entry step never fired on
 Keith's YouTube build; v1.1 found the three dots and opened the panel but
 never tapped Block; v1.2 tapped Block with a node click that the panel
 silently ignored, then claimed success on faith; v1.4 added the Skip
 fallback for ads with no Block path at all; v1.5 is tuned on v1.4's
-full-day burn test — see the flow below for what changed).
+full-day burn test; v1.6 answers the install-card overlays that broke
+v1.5's first evening — see the flow below for what changed).
 
 ## What it does
 
@@ -137,14 +138,27 @@ Safety rails:
   (fallback)** — never as a block, and not as a failure either: the ad
   ended, no block was filed. Block remains the primary weapon wherever
   a door exists.
-- **Panel shell wait (v1.5):** the My Ad Center panel renders its
-  shell — title and Close — before its rows. A scan that arrives
-  during the shell used to count a failure; at one point in the burn
-  test three straight shell-only scans burned all three tries on a
-  single ad and forced the 60 s backoff. A shell-only panel now gets
-  a longer wait with rescans until its rows land, and the panel labels
-  kept for the log refresh every poll, so a failure report shows the
-  panel's final state rather than its first empty shell.
+- **Panel shell wait (v1.5, widened in v1.6):** the My Ad Center panel
+  renders its shell — title and Close — before its rows. A scan that
+  arrives during the shell used to count a failure; at one point in
+  the burn test three straight shell-only scans burned all three
+  tries on a single ad and forced the 60 s backoff. A panel still
+  missing its Block row now gets a longer wait with rescans until the
+  rows land, and the panel labels kept for the log refresh every
+  poll, so a failure report shows the panel's final state rather
+  than its first empty shell. Since v1.6 the long wait covers **any**
+  panel window still missing its row — a panel that opens as an
+  overlay inside the page window carries the whole page in its tree,
+  which defeated the strict shell test.
+- **Overlay flicker grace (v1.6):** the install-card ads (CinePush,
+  CineShot) open the panel as an overlay inside the page window, and
+  the window list flickers while the card expands — one poll can see
+  neither YouTube nor the panel mid-attempt. That flicker used to
+  abandon the attempt on the spot and leave the card hanging open.
+  The "left YouTube" reset now has to persist for 3 seconds of polls
+  before it can end an attempt, and a panel wait that truly times out
+  taps Close on the way out, so a failed attempt leaves nothing
+  hanging on screen.
 - **No-Block-path panels (v1.5):** one panel species — "Google shows
   ads based on settings for this device" — carries **no Block row by
   design** (Report only). It is recognized on sight: the panel is
