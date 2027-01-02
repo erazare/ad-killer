@@ -8,13 +8,15 @@ every ad.
 **Deliverable:** `ad-killer.apk` — a debug-signed, sideloadable APK, released
 through the **Releases section of this GitHub repository** (not on any website,
 not on the Play Store). Package `dev.dgaf.autoblocker`, min Android 8.0
-(API 26), target API 35. **Version 1.6** (v1.0's entry step never fired on
+(API 26), target API 35. **Version 1.7** (v1.0's entry step never fired on
 Keith's YouTube build; v1.1 found the three dots and opened the panel but
 never tapped Block; v1.2 tapped Block with a node click that the panel
 silently ignored, then claimed success on faith; v1.4 added the Skip
 fallback for ads with no Block path at all; v1.5 is tuned on v1.4's
 full-day burn test; v1.6 answers the install-card overlays that broke
-v1.5's first evening — see the flow below for what changed).
+v1.5's first evening; v1.7 takes the Skip during the long panel wait and
+walks through the fullscreen two-row sheet itself — see the flow below
+for what changed).
 
 ## What it does
 
@@ -165,6 +167,24 @@ Safety rails:
   closed, the attempt ends as neither a block nor a failure, the entry
   paths stay suppressed for that ad, and the Skip fallback (its grace
   clock already served) owns the ad from there.
+- **Skip during the long wait (v1.7):** entry through the player's own
+  dots makes the tracked "panel" the player window itself, and no
+  Block row ever materializes in that tree — the attempt used to ride
+  the full 12 s wait out to a failure while the ad sat there
+  skippable. During the long row wait only (never the ordinary wait),
+  a Skip control appearing in any window is now taken instead: the
+  log writes it as a fallback skip in its own words, the panel is
+  closed on the way out, and the attempt ends cleanly — not as a
+  block, and not as a failure.
+- **The two-row sheet (v1.7):** in fullscreen, an ad's entry opens a
+  small sheet first — just the rows **My Ad Center** and **Dismiss**
+  (a "Drag handle" may ride along). Dismiss is a dead end that lets
+  the ad run; My Ad Center is the only working door. The sheet is
+  recognized on sight — both labels, no Block row, none of the full
+  panel's furniture — and its My Ad Center row is tapped, then the
+  normal panel wait continues. Dismiss is never tapped, and the
+  player is never re-enlarged after a block: the app stays on the ad
+  side and out of the player's chrome.
 
 ## Install on the tablet
 

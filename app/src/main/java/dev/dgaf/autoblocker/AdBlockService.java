@@ -117,6 +117,38 @@ import java.util.Locale;
  *  - A panel wait that truly times out now taps Close on the way out.
  *    A failed attempt no longer leaves a panel hanging open.
  *
+ * v1.7 changes, both from Keith's 2027-01-01 field notes and logs
+ * (authorized 2027-01-02):
+ *  - Skip during the long panel wait. The banked player-dots case
+ *    (2026-12-31, 21:07): entry through the PLAYER's own dots makes
+ *    the tracked "panel" the player window itself, no Block row ever
+ *    materializes in that tree, and the attempt rode the full 12 s
+ *    wait out to a failure — while the ad turned skippable during
+ *    the wait and the retry through the card dots killed it
+ *    instantly. It recurred 2027-01-01 (11:33: a 59-second ad, "Skip
+ *    ad" visible from 0:13, panel never grew a row, attempt failed
+ *    without taking it). Now, during the LONG row wait only — never
+ *    the ordinary wait — a Skip control appearing in any window is
+ *    taken instead: logged as a fallback skip in its own words,
+ *    never as a block, and the attempt ends cleanly (panel closed on
+ *    the way out) rather than as a failure.
+ *  - The two-row sheet. In fullscreen, an ad's dots open a small
+ *    sheet first — exactly two rows, "My Ad Center" and "Dismiss"
+ *    (a "Drag handle" label may ride along). Dismiss is a dead end:
+ *    the ad just keeps playing. My Ad Center is the only working
+ *    door: it drops the player out of fullscreen and the real panel
+ *    opens. Through 2027-01-01 Keith tapped My Ad Center by hand
+ *    every time (four times in the post-clear log alone); the
+ *    23:56 drag-handle variant got through only incidentally, via a
+ *    Block-row-position tap. The sheet is now recognized on sight —
+ *    My Ad Center + Dismiss, no Block row, none of the full panel's
+ *    furniture — and its My Ad Center row is tapped deliberately,
+ *    then the normal panel wait continues. Dismiss is NEVER tapped.
+ *    Re-enlarging the player after a block stays rejected (Keith's
+ *    call, 2027-01-01): the app never recorded the prior state, and
+ *    a tool that changes the screen to a state the user didn't
+ *    choose has stopped working for the user.
+ *
  * Safety rules baked in:
  *  - New attempts start ONLY inside com.google.android.youtube.
  *  - The three-dot "More options" tap happens ONLY while an ad is detected
@@ -173,6 +205,7 @@ public class AdBlockService extends AccessibilityService {
     private boolean panelLogged = false;
     private boolean shellPanelSeen = false;
     private boolean rowWaitLogged = false;
+    private boolean sheetTraversed = false;
     private long noBlockPathUntil = 0;
     private long goneSince = 0;
     private String lastPanelLabels = "";
@@ -268,6 +301,7 @@ public class AdBlockService extends AccessibilityService {
         panelLogged = false;
         shellPanelSeen = false;
         rowWaitLogged = false;
+        sheetTraversed = false;
         goneSince = 0;
         lastPanelLabels = "";
         lastPanelWhere = "";
@@ -519,6 +553,36 @@ public class AdBlockService extends AccessibilityService {
                 lastPanelWhere = panel.describe();
                 lastPanelLabels = labels;
             }
+            if (!sheetTraversed && isTwoRowSheet(panel.root)) {
+                // v1.7: the fullscreen two-row sheet (My Ad Center /
+                // Dismiss) is a doorway, not the panel. Tap the My Ad
+                // Center ROW — gesture-first, it is the same web-style
+                // surface as the Block row — and let the normal panel
+                // wait continue from there. Dismiss is never tapped:
+                // it just lets the ad run. One landed tap per attempt;
+                // if the sheet is somehow still up afterwards, the
+                // ordinary wait machinery owns what happens next.
+                AccessibilityNodeInfo row =
+                        findTextOrDescExact(panel.root, "My Ad Center");
+                if (row != null) {
+                    int m = tapPanelItem(row, "My Ad Center row (sheet)", true);
+                    if (m != TAP_NONE) {
+                        sheetTraversed = true;
+                        LogStore.log(this, "Two-row sheet (My Ad Center / "
+                                + "Dismiss): tapped the 'My Ad Center' row "
+                                + "(via " + tapMethodName(m) + ") to open "
+                                + "the panel — Dismiss is a dead end and "
+                                + "is never tapped. Continuing to wait for "
+                                + "the Block row.");
+                    } else {
+                        LogStore.log(this, "Two-row sheet (My Ad Center / "
+                                + "Dismiss): the 'My Ad Center' row was "
+                                + "found but no tap could be dispatched; "
+                                + "will retry on the next poll.");
+                    }
+                    return;
+                }
+            }
             AccessibilityNodeInfo block = findBlockInRoot(panel.root);
             if (block == null && isDeviceSettingsPanel(panel.root)) {
                 // v1.5: this panel has no Block row BY DESIGN (Report
@@ -574,6 +638,38 @@ public class AdBlockService extends AccessibilityService {
                             + "deadline — holding the long wait for the "
                             + "rows to land.");
                 }
+                // v1.7: during the LONG wait only, an ad that turns
+                // skippable is skipped rather than ridden out to a
+                // failure (the player-dots case: the tracked "panel"
+                // is the player window and no row is ever coming).
+                // Counted as a fallback skip, never as a block, and
+                // not as a failure — the ad ended, the machine worked.
+                AccessibilityNodeInfo skip = findSkipInRoots(roots);
+                if (skip != null) {
+                    int m = tapPanelItem(skip, "Skip (long wait)", true);
+                    if (m != TAP_NONE) {
+                        LogStore.log(this, "SKIPPED (fallback, taken "
+                                + "during the long panel wait): no Block "
+                                + "row landed, but '" + labelOf(skip)
+                                + "' appeared — took the skip (via "
+                                + tapMethodName(m) + ") instead of riding "
+                                + "the wait out to a failure. Not a block; "
+                                + "the ad ended without filing one.");
+                        AccessibilityNodeInfo close =
+                                findCloseButton(panel.root);
+                        if (close != null && tapNode(close, "Close")) {
+                            LogStore.log(this, "Closed the panel on the "
+                                    + "way out.");
+                        }
+                        consecFails = 0;
+                        state = State.COOLDOWN;
+                        cooldownUntil = now + SKIP_COOLDOWN_MS;
+                    } else {
+                        LogStore.log(this, "Skip (long wait): control "
+                                + "found but the tap could not be "
+                                + "dispatched; the long wait continues.");
+                    }
+                }
                 return;
             }
             if (panelLogged) {
@@ -591,6 +687,23 @@ public class AdBlockService extends AccessibilityService {
                 fail("panel never opened (no My Ad Center found in any window)");
             }
         }
+    }
+
+    /** The two-row sheet (v1.7): in fullscreen, an ad's entry opens a
+     *  small sheet first — the rows "My Ad Center" and "Dismiss", with
+     *  an optional "Drag handle" — instead of the panel itself. Pinned
+     *  by what it LACKS as much as what it holds: no Block row and none
+     *  of the full panel's furniture (Report, About this advertiser,
+     *  Customize), so a full panel or a bare shell can never be
+     *  mistaken for it. Dismiss is evidence, never a tap target. */
+    private boolean isTwoRowSheet(AccessibilityNodeInfo root) {
+        if (findTextOrDescContains(root, "My Ad Center") == null) return false;
+        if (findTextOrDescExact(root, "Dismiss") == null) return false;
+        if (findBlockInRoot(root) != null) return false;
+        if (findTextOrDescExact(root, "Report") != null) return false;
+        if (findTextOrDescContains(root, "About this advertiser") != null) return false;
+        if (findTextOrDescContains(root, "Customize") != null) return false;
+        return true;
     }
 
     /** The panel SHELL: the "My Ad Center" title and Close are up but
@@ -953,6 +1066,20 @@ public class AdBlockService extends AccessibilityService {
                 if (looksDangerous(n)) continue;
                 return n;
             }
+        }
+        return null;
+    }
+
+    /** The Skip control, searched across ALL windows (v1.7's
+     *  long-wait skip): the player window holding the Skip control is
+     *  not necessarily the window tracked as the panel — in the
+     *  player-dots case the two are the same window, in the card case
+     *  they are not. Same exact-label, visible-and-enabled test as the
+     *  idle fallback. */
+    private AccessibilityNodeInfo findSkipInRoots(List<RootInfo> roots) {
+        for (RootInfo ri : roots) {
+            AccessibilityNodeInfo skip = findSkipButton(ri.root);
+            if (skip != null) return skip;
         }
         return null;
     }
